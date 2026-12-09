@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "calciner-coal-scale"
+version = "1.0.0"
+description = "Multi-line cement calciner coal consumption aggregation and scale-robust thermal regression service"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+calciner-coal-scale = "calciner_coal_scale.cli:main"
