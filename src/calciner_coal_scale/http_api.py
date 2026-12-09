@@ -4,10 +4,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from calciner_coal_scale.ash_scale_fence import StaleRuleFenceError
 from calciner_coal_scale.cement_wal_ckpt import LedgerNotFoundError, OptimisticLockError
 from calciner_coal_scale.clinker_pad_mask import CoalScaleSpec
+from calciner_coal_scale.extreme_coal_guard import ExtremeCoalGuardError
 from calciner_coal_scale.kiln_feed_stream import StreamValidationError
 
 from .coordinator import CalcinerCoordinator
@@ -20,6 +22,9 @@ REGISTERED_ROUTES = (
     "POST /api/v1/calciner/ingest",
     "POST /api/v1/calciner/retract",
     "POST /api/v1/calciner/rules/rollback",
+    "POST /api/v1/calciner/guard/arbitrate",
+    "GET /api/v1/calciner/guard/evidence",
+    "GET /api/v1/calciner/ledger/reconcile",
 )
 
 
@@ -31,7 +36,9 @@ class CalcinerRouter:
 
     def dispatch(self, method: str, path: str, body: bytes = b"") -> tuple[int, dict[str, Any]]:
         """Dispatch an HTTP method/path/body tuple into (status_code, json_payload)."""
-        clean_path = path.split("?", 1)[0]
+        parsed = urlparse(path)
+        clean_path = parsed.path
+        query = parse_qs(parsed.query)
         upper_method = method.upper()
 
         try:
@@ -49,6 +56,15 @@ class CalcinerRouter:
                 return HTTPStatus.OK, self.coordinator.get_state_summary()
             if upper_method == "GET" and clean_path == "/api/v1/calciner/parity":
                 return HTTPStatus.OK, self.coordinator.verify_parity().to_dict()
+            if upper_method == "GET" and clean_path == "/api/v1/calciner/guard/evidence":
+                rule_version = query.get("rule_version", [None])[0]
+                return HTTPStatus.OK, {
+                    "rule_version": rule_version or self.coordinator.get_state_summary()["rule_version"],
+                    "evidence": self.coordinator.guard_evidence(rule_version),
+                }
+            if upper_method == "GET" and clean_path == "/api/v1/calciner/ledger/reconcile":
+                rule_version = query.get("rule_version", [None])[0]
+                return HTTPStatus.OK, self.coordinator.reconcile_ledger(rule_version)
 
             if upper_method == "POST":
                 payload = json.loads(body.decode("utf-8")) if body else {}
@@ -64,6 +80,17 @@ class CalcinerRouter:
                         raw_records=records,
                         window_cutoff_ts=cutoff_ts,
                         expected_lock_rev=int(expected_rev) if expected_rev is not None else None,
+                    )
+                    return HTTPStatus.OK, result
+
+                if clean_path == "/api/v1/calciner/guard/arbitrate":
+                    records = payload.get("records", [])
+                    cutoff_ts = int(payload.get("window_cutoff_ts", 2_000_000_000))
+                    rule_version = payload.get("rule_version")
+                    result = self.coordinator.arbitrate_window(
+                        raw_records=records,
+                        window_cutoff_ts=cutoff_ts,
+                        rule_version=str(rule_version) if rule_version else None,
                     )
                     return HTTPStatus.OK, result
 
@@ -109,6 +136,8 @@ class CalcinerRouter:
             return HTTPStatus.CONFLICT, {"error": "optimistic_lock_conflict", "detail": str(exc)}
         except StaleRuleFenceError as exc:
             return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "stale_rule_fenced", "detail": str(exc)}
+        except ExtremeCoalGuardError as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "coal_guard_evaluation_failed", "detail": str(exc)}
         except LedgerNotFoundError as exc:
             return HTTPStatus.NOT_FOUND, {"error": "ledger_not_found", "detail": str(exc)}
         except (StreamValidationError, ValueError, KeyError, json.JSONDecodeError) as exc:

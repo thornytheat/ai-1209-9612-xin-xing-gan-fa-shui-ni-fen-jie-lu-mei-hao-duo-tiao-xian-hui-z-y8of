@@ -17,6 +17,28 @@
     "spike_z_threshold": 4.5,
     "gradient_clip_norm": 25.0
   },
+  "extreme_guard": {
+    "spike_z_threshold": 4.5,
+    "isolate_z_threshold": 8.0,
+    "transition_z_threshold": 2.5,
+    "transition_min_run": 3,
+    "corroborate_min_lines": 1,
+    "corroboration_tolerance_ts": 300,
+    "downweight_floor": 0.1,
+    "uncorroborated_transition_factor": 0.5,
+    "isolate_extreme_exp2": 360,
+    "empty_bucket_min_run": 3,
+    "empty_bucket_heat_ratio": 0.02,
+    "quality_qnet_shift_log": 0.08,
+    "quality_ash_moist_index": 0.12,
+    "quality_hard_qnet_log": 0.35,
+    "max_ash_pct": 42.0,
+    "max_moisture_pct": 22.0,
+    "min_robust_sigma": 1.0,
+    "relative_robust_sigma_floor": 0.03,
+    "neighbor_shift_min_samples": 2,
+    "enable_cross_line": true
+  },
   "regression": {
     "feature_dim": 4,
     "base_lr": 0.04,

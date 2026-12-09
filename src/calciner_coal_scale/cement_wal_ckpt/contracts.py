@@ -1,6 +1,7 @@
 """Contracts for SQLite WAL kiln checkpointing, optimistic locking, and rollback."""
 
 from dataclasses import dataclass
+from typing import Any
 
 from calciner_coal_scale.calciner_step_update.contracts import ThermalModelState
 from calciner_coal_scale.clinker_pad_mask.contracts import CoalScaleSpec
@@ -40,6 +41,7 @@ class CommitReceipt:
     lock_rev: int
     idempotent_replay: bool
     checkpoint: CheckpointSnapshot
+    guard_report: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,7 @@ class RetractionReceipt:
     new_lock_rev: int
     remaining_shard_count: int
     checkpoint: CheckpointSnapshot
+    guard_report: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -65,3 +68,4 @@ class RollbackOutcome:
     isolated_shard_count: int
     isolated_ckpt_count: int
     checkpoint: CheckpointSnapshot
+    guard_report: Any | None = None

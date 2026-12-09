@@ -19,6 +19,11 @@ from calciner_coal_scale.clinker_pad_mask.contracts import (
 )
 from calciner_coal_scale.coal_heat_reducer.contracts import HeatAccumulatorState
 from calciner_coal_scale.coal_heat_reducer.service import CoalHeatReducerService
+from calciner_coal_scale.extreme_coal_guard.contracts import (
+    CoalGuardReport,
+    ExtremeCoalGuardPolicy,
+)
+from calciner_coal_scale.extreme_coal_guard.service import ExtremeCoalGuardService
 
 from .contracts import (
     CheckpointSnapshot,
@@ -136,6 +141,8 @@ class CementWalCheckpointService:
         db_path: str | Path = ":memory:",
         initial_rule: CoalScaleSpec | None = None,
         step_config: RegressionStepConfig | None = None,
+        guard_policy: ExtremeCoalGuardPolicy | None = None,
+        guard_service: ExtremeCoalGuardService | None = None,
     ) -> None:
         self._db_path = str(db_path)
         if self._db_path != ":memory:":
@@ -149,6 +156,7 @@ class CementWalCheckpointService:
         self._conn.row_factory = sqlite3.Row
         self._reducer = CoalHeatReducerService()
         self._stepper = CalcinerStepUpdateService(step_config)
+        self._guard = guard_service or ExtremeCoalGuardService(guard_policy)
         self._journal_mode = self._init_schema(initial_rule or CoalScaleSpec(rule_version="cal-2026.01"))
 
     def close(self) -> None:
@@ -220,6 +228,45 @@ class CementWalCheckpointService:
                 created_ts INTEGER NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS coal_guard_evidence (
+                evidence_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rule_version TEXT NOT NULL,
+                sample_id TEXT NOT NULL,
+                kiln_line_id TEXT NOT NULL,
+                batch_seq INTEGER NOT NULL,
+                sample_ts INTEGER NOT NULL,
+                decision TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                original_weight REAL NOT NULL,
+                final_weight REAL NOT NULL,
+                factor REAL NOT NULL,
+                line_robust_z REAL NOT NULL,
+                cross_line_robust_z REAL NOT NULL,
+                neighbor_corroborated INTEGER NOT NULL,
+                transition_id TEXT NOT NULL DEFAULT '',
+                upstream_mask_reason TEXT NOT NULL DEFAULT '',
+                neighbor_lines_json TEXT NOT NULL DEFAULT '[]',
+                fingerprint TEXT NOT NULL,
+                lock_rev INTEGER NOT NULL,
+                created_ts INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS coal_guard_ledger (
+                rule_version TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                decision_counts_json TEXT NOT NULL,
+                transitions_json TEXT NOT NULL,
+                evidence_count INTEGER NOT NULL,
+                isolated_count INTEGER NOT NULL,
+                downweighted_count INTEGER NOT NULL,
+                transition_count INTEGER NOT NULL,
+                empty_bucket_count INTEGER NOT NULL,
+                lock_rev INTEGER NOT NULL,
+                updated_ts INTEGER NOT NULL
+            )
+            """,
         )
         cur.execute("BEGIN IMMEDIATE;")
         try:
@@ -253,6 +300,10 @@ class CementWalCheckpointService:
                 model_init = self._stepper.initial_model(default_rule.rule_version)
                 heat_init = self._reducer.empty_state(default_rule.rule_version)
                 self._insert_checkpoint(cur, default_rule.rule_version, 0, model_init, heat_init, now_ts)
+                empty_report = self._guard.arbitrate((), rule_version=default_rule.rule_version)
+                self._persist_guard_report(
+                    cur, default_rule.rule_version, empty_report, 0, now_ts
+                )
             cur.execute("COMMIT;")
         except Exception:
             if self._conn.in_transaction:
@@ -420,17 +471,112 @@ class CementWalCheckpointService:
                         self._reducer.empty_state(spec.rule_version),
                         now_ts,
                     )
+                    empty_guard = self._guard.arbitrate((), rule_version=spec.rule_version)
+                    self._persist_guard_report(cur, spec.rule_version, empty_guard, new_rev, now_ts)
             cur.execute("COMMIT;")
             return new_rev
         except Exception:
             cur.execute("ROLLBACK;")
             raise
 
+    def _load_active_records(self, cur: sqlite3.Cursor, rule_version: str) -> list[ScaledClinkerRecord]:
+        """Decode all records belonging to COMMITTED shards of one rule version."""
+        rows = cur.execute(
+            """
+            SELECT records_json FROM batch_ingest_ledger
+            WHERE rule_version=? AND status='COMMITTED'
+            ORDER BY rowid ASC
+            """,
+            (rule_version,),
+        ).fetchall()
+        all_records: list[ScaledClinkerRecord] = []
+        for row in rows:
+            all_records.extend(_decode_records(str(row["records_json"])))
+        return all_records
+
+    def _persist_guard_report(
+        self,
+        cur: sqlite3.Cursor,
+        rule_version: str,
+        report: CoalGuardReport,
+        lock_rev: int,
+        now_ts: int,
+    ) -> None:
+        """Replace the rule's guard evidence/fingerprint inside the caller's write transaction."""
+        cur.execute("DELETE FROM coal_guard_evidence WHERE rule_version=?", (rule_version,))
+        for item in report.evidence:
+            cur.execute(
+                """
+                INSERT INTO coal_guard_evidence (
+                    rule_version, sample_id, kiln_line_id, batch_seq, sample_ts,
+                    decision, reason, original_weight, final_weight, factor,
+                    line_robust_z, cross_line_robust_z, neighbor_corroborated,
+                    transition_id, upstream_mask_reason, neighbor_lines_json,
+                    fingerprint, lock_rev, created_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rule_version,
+                    item.sample_id,
+                    item.kiln_line_id,
+                    item.batch_seq,
+                    item.sample_ts,
+                    item.decision,
+                    item.reason,
+                    item.original_weight,
+                    item.final_weight,
+                    item.factor,
+                    item.line_robust_z,
+                    item.cross_line_robust_z,
+                    1 if item.neighbor_corroborated else 0,
+                    item.transition_id,
+                    item.upstream_mask_reason,
+                    json.dumps(list(item.neighbor_lines), separators=(",", ":")),
+                    report.fingerprint,
+                    lock_rev,
+                    now_ts,
+                ),
+            )
+        cur.execute(
+            """
+            INSERT INTO coal_guard_ledger (
+                rule_version, fingerprint, decision_counts_json, transitions_json,
+                evidence_count, isolated_count, downweighted_count, transition_count,
+                empty_bucket_count, lock_rev, updated_ts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rule_version) DO UPDATE SET
+                fingerprint=excluded.fingerprint,
+                decision_counts_json=excluded.decision_counts_json,
+                transitions_json=excluded.transitions_json,
+                evidence_count=excluded.evidence_count,
+                isolated_count=excluded.isolated_count,
+                downweighted_count=excluded.downweighted_count,
+                transition_count=excluded.transition_count,
+                empty_bucket_count=excluded.empty_bucket_count,
+                lock_rev=excluded.lock_rev,
+                updated_ts=excluded.updated_ts
+            """,
+            (
+                rule_version,
+                report.fingerprint,
+                json.dumps(dict(sorted(report.decision_counts.items())), separators=(",", ":")),
+                json.dumps([t.to_dict() for t in report.transitions], separators=(",", ":"), sort_keys=True),
+                len(report.evidence),
+                report.isolated_count,
+                report.downweighted_count,
+                report.transition_count,
+                report.empty_bucket_count,
+                lock_rev,
+                now_ts,
+            ),
+        )
+
     def _recompute_active_rule_state(
         self,
         cur: sqlite3.Cursor,
         rule_version: str,
-    ) -> tuple[ThermalModelState, HeatAccumulatorState, int]:
+    ) -> tuple[ThermalModelState, HeatAccumulatorState, int, CoalGuardReport]:
+        """Re-adjudicate the full active union and recompute heat/model state deterministically."""
         rows = cur.execute(
             """
             SELECT records_json FROM batch_ingest_ledger
@@ -443,12 +589,150 @@ class CementWalCheckpointService:
         for row in rows:
             all_records.extend(_decode_records(str(row["records_json"])))
 
-        heat_state = self._reducer.reduce_records(all_records, rule_version=rule_version)
+        guard_report = self._guard.arbitrate(all_records, rule_version=rule_version)
+        gated_records = guard_report.gated_records
+        heat_state = self._reducer.reduce_records(gated_records, rule_version=rule_version)
         model_state = self._stepper.initial_model(rule_version)
-        if all_records:
-            grad_acc = self._stepper.accumulate_gradients(all_records, model_state)
+        if gated_records:
+            grad_acc = self._stepper.accumulate_gradients(gated_records, model_state)
             model_state = self._stepper.apply_step(model_state, grad_acc).model_state
-        return model_state, heat_state, len(rows)
+        return model_state, heat_state, len(rows), guard_report
+
+    def load_active_records(self, rule_version: str | None = None) -> list[ScaledClinkerRecord]:
+        """Public read of the decoded canonical records behind the active rule ledger."""
+        cur = self._conn.cursor()
+        if rule_version is None:
+            _, rule_version = self._read_meta(cur)
+        return self._load_active_records(cur, rule_version)
+
+    def get_guard_ledger(self, rule_version: str | None = None) -> dict[str, object] | None:
+        """Return the persisted guard fingerprint/count row for a rule version."""
+        cur = self._conn.cursor()
+        if rule_version is None:
+            _, rule_version = self._read_meta(cur)
+        row = cur.execute(
+            "SELECT * FROM coal_guard_ledger WHERE rule_version=?",
+            (rule_version,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "rule_version": str(row["rule_version"]),
+            "fingerprint": str(row["fingerprint"]),
+            "decision_counts": json.loads(str(row["decision_counts_json"])),
+            "transitions": json.loads(str(row["transitions_json"])),
+            "evidence_count": int(row["evidence_count"]),
+            "isolated_count": int(row["isolated_count"]),
+            "downweighted_count": int(row["downweighted_count"]),
+            "transition_count": int(row["transition_count"]),
+            "empty_bucket_count": int(row["empty_bucket_count"]),
+            "lock_rev": int(row["lock_rev"]),
+            "updated_ts": int(row["updated_ts"]),
+        }
+
+    def get_guard_evidence(self, rule_version: str | None = None) -> list[dict[str, object]]:
+        """Return persisted adjudication evidence rows ordered by insertion."""
+        cur = self._conn.cursor()
+        if rule_version is None:
+            _, rule_version = self._read_meta(cur)
+        rows = cur.execute(
+            """
+            SELECT * FROM coal_guard_evidence
+            WHERE rule_version=? ORDER BY evidence_id ASC
+            """,
+            (rule_version,),
+        ).fetchall()
+        return [
+            {
+                "sample_id": str(row["sample_id"]),
+                "kiln_line_id": str(row["kiln_line_id"]),
+                "batch_seq": int(row["batch_seq"]),
+                "sample_ts": int(row["sample_ts"]),
+                "decision": str(row["decision"]),
+                "reason": str(row["reason"]),
+                "original_weight": float(row["original_weight"]),
+                "final_weight": float(row["final_weight"]),
+                "factor": float(row["factor"]),
+                "line_robust_z": float(row["line_robust_z"]),
+                "cross_line_robust_z": float(row["cross_line_robust_z"]),
+                "neighbor_corroborated": bool(int(row["neighbor_corroborated"])),
+                "transition_id": str(row["transition_id"]),
+                "upstream_mask_reason": str(row["upstream_mask_reason"]),
+                "neighbor_lines": json.loads(str(row["neighbor_lines_json"])),
+                "fingerprint": str(row["fingerprint"]),
+                "lock_rev": int(row["lock_rev"]),
+            }
+            for row in rows
+        ]
+
+    def reconcile_guard_ledger(self, rule_version: str | None = None) -> dict[str, object]:
+        """Re-run the deterministic guard over committed records and verify persisted evidence.
+
+        This is the downstream ledger cross-check: the freshly arbitrated fingerprint,
+        per-sample decisions/weights, evidence rows, and active checkpoint statistics must all
+        agree with what was committed under ``BEGIN IMMEDIATE``.
+        """
+        cur = self._conn.cursor()
+        lock_rev, active_rule = self._read_meta(cur)
+        target_rule = rule_version or active_rule
+        records = self._load_active_records(cur, target_rule)
+        report = self._guard.arbitrate(records, rule_version=target_rule)
+        persisted = self.get_guard_ledger(target_rule)
+        persisted_evidence = self.get_guard_evidence(target_rule)
+        checkpoint = self._read_active_checkpoint(cur, target_rule)
+
+        mismatches: list[str] = []
+        if persisted is None:
+            mismatches.append("missing_persisted_guard_ledger")
+            persisted_fingerprint = ""
+        else:
+            persisted_fingerprint = str(persisted["fingerprint"])
+            if persisted_fingerprint != report.fingerprint:
+                mismatches.append("guard_fingerprint_mismatch")
+            if int(persisted["evidence_count"]) != len(report.evidence):
+                mismatches.append("evidence_count_mismatch")
+            if int(persisted["isolated_count"]) != report.isolated_count:
+                mismatches.append("isolated_count_mismatch")
+            if int(persisted["downweighted_count"]) != report.downweighted_count:
+                mismatches.append("downweighted_count_mismatch")
+            if int(persisted["transition_count"]) != report.transition_count:
+                mismatches.append("transition_count_mismatch")
+            if int(persisted["empty_bucket_count"]) != report.empty_bucket_count:
+                mismatches.append("empty_bucket_count_mismatch")
+
+        fresh_by_sample = {item.sample_id: item for item in report.evidence}
+        if len(persisted_evidence) != len(report.evidence):
+            mismatches.append("persisted_evidence_row_count_mismatch")
+        for row in persisted_evidence:
+            item = fresh_by_sample.get(str(row["sample_id"]))
+            if item is None:
+                mismatches.append(f"stale_evidence_row:{row['sample_id']}")
+                continue
+            if row["decision"] != item.decision:
+                mismatches.append(f"decision_mismatch:{item.sample_id}")
+            if abs(float(row["final_weight"]) - item.final_weight) > 1e-12:
+                mismatches.append(f"final_weight_mismatch:{item.sample_id}")
+
+        recomputed_heat = self._reducer.reduce_records(report.gated_records, rule_version=target_rule)
+        if recomputed_heat.active_count != checkpoint.heat_state.active_count:
+            mismatches.append("checkpoint_active_count_mismatch")
+        if recomputed_heat.total_weight_dec != checkpoint.heat_state.total_weight_dec:
+            mismatches.append("checkpoint_total_weight_mismatch")
+        if recomputed_heat.mean_heat_dec != checkpoint.heat_state.mean_heat_dec:
+            mismatches.append("checkpoint_mean_heat_mismatch")
+
+        return {
+            "consistent": not mismatches,
+            "lock_rev": lock_rev,
+            "rule_version": target_rule,
+            "active_rule_version": active_rule,
+            "fingerprint": report.fingerprint,
+            "persisted_fingerprint": persisted_fingerprint,
+            "mismatches": mismatches,
+            "report": report.to_dict(),
+            "persisted_evidence_count": len(persisted_evidence),
+            "checkpoint_state_hash": checkpoint.state_hash,
+        }
 
     def commit_shard_batch(
         self,
@@ -471,6 +755,8 @@ class CementWalCheckpointService:
             if existing is not None and str(existing["status"]) == "COMMITTED":
                 lock_rev, active_rule = self._read_meta(cur)
                 ckpt = self._read_active_checkpoint(cur, active_rule)
+                replay_records = self._load_active_records(cur, active_rule)
+                replay_guard = self._guard.arbitrate(replay_records, rule_version=active_rule)
                 cur.execute("COMMIT;")
                 return CommitReceipt(
                     idempotency_key=idempotency_key,
@@ -479,6 +765,7 @@ class CementWalCheckpointService:
                     lock_rev=lock_rev,
                     idempotent_replay=True,
                     checkpoint=ckpt,
+                    guard_report=replay_guard,
                 )
 
             lock_rev, active_rule = self._read_meta(cur)
@@ -524,12 +811,15 @@ class CementWalCheckpointService:
                 ),
             )
 
-            model_state, heat_state, _ = self._recompute_active_rule_state(cur, active_rule)
+            model_state, heat_state, _remaining, guard_report = self._recompute_active_rule_state(
+                cur, active_rule
+            )
             cur.execute(
                 "UPDATE ledger_meta SET lock_rev=? WHERE meta_key='primary'",
                 (new_rev,),
             )
             ckpt = self._insert_checkpoint(cur, active_rule, new_rev, model_state, heat_state, now_ts)
+            self._persist_guard_report(cur, active_rule, guard_report, new_rev, now_ts)
             cur.execute("COMMIT;")
             return CommitReceipt(
                 idempotency_key=idempotency_key,
@@ -538,6 +828,7 @@ class CementWalCheckpointService:
                 lock_rev=new_rev,
                 idempotent_replay=False,
                 checkpoint=ckpt,
+                guard_report=guard_report,
             )
         except Exception:
             cur.execute("ROLLBACK;")
@@ -580,12 +871,15 @@ class CementWalCheckpointService:
                 (idempotency_key, reason, lock_rev, new_rev, now_ts),
             )
 
-            model_state, heat_state, remaining = self._recompute_active_rule_state(cur, active_rule)
+            model_state, heat_state, remaining, guard_report = self._recompute_active_rule_state(
+                cur, active_rule
+            )
             cur.execute(
                 "UPDATE ledger_meta SET lock_rev=? WHERE meta_key='primary'",
                 (new_rev,),
             )
             ckpt = self._insert_checkpoint(cur, active_rule, new_rev, model_state, heat_state, now_ts)
+            self._persist_guard_report(cur, active_rule, guard_report, new_rev, now_ts)
             cur.execute("COMMIT;")
             return RetractionReceipt(
                 retracted_key=idempotency_key,
@@ -594,6 +888,7 @@ class CementWalCheckpointService:
                 new_lock_rev=new_rev,
                 remaining_shard_count=remaining,
                 checkpoint=ckpt,
+                guard_report=guard_report,
             )
         except Exception:
             cur.execute("ROLLBACK;")
@@ -654,8 +949,11 @@ class CementWalCheckpointService:
                 "UPDATE ledger_meta SET lock_rev=?, active_rule_version=? WHERE meta_key='primary'",
                 (new_rev, target_rule_version),
             )
-            model_state, heat_state, _ = self._recompute_active_rule_state(cur, target_rule_version)
+            model_state, heat_state, _remaining, guard_report = self._recompute_active_rule_state(
+                cur, target_rule_version
+            )
             ckpt = self._insert_checkpoint(cur, target_rule_version, new_rev, model_state, heat_state, now_ts)
+            self._persist_guard_report(cur, target_rule_version, guard_report, new_rev, now_ts)
             cur.execute("COMMIT;")
 
             spec = CoalScaleSpec(
@@ -674,6 +972,7 @@ class CementWalCheckpointService:
                 isolated_shard_count=isolated_shards,
                 isolated_ckpt_count=isolated_ckpts,
                 checkpoint=ckpt,
+                guard_report=guard_report,
             )
         except Exception:
             cur.execute("ROLLBACK;")

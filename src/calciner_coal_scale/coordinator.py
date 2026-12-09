@@ -1,6 +1,7 @@
-"""Top-level coordinator wiring all seven calciner aggregation and regression modules."""
+"""Top-level coordinator wiring all eight calciner aggregation and protection modules."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -18,6 +19,11 @@ from calciner_coal_scale.cement_wal_ckpt import (
 )
 from calciner_coal_scale.clinker_pad_mask import ClinkerPadMaskService, CoalScaleSpec
 from calciner_coal_scale.coal_heat_reducer import CoalHeatReducerService, HeatAccumulatorState
+from calciner_coal_scale.extreme_coal_guard import (
+    CoalGuardReport,
+    ExtremeCoalGuardPolicy,
+    ExtremeCoalGuardService,
+)
 from calciner_coal_scale.kiln_feed_stream import KilnFeedSample, KilnFeedStreamService
 from calciner_coal_scale.kiln_scale_probe import (
     FaultReplaySuiteReport,
@@ -32,6 +38,42 @@ def _load_defaults(config_path: Path | None = None) -> dict[str, Any]:
     if candidate.is_file():
         return json.loads(candidate.read_text(encoding="utf-8"))
     return {}
+
+
+def guard_summary(report: CoalGuardReport | None) -> dict[str, Any]:
+    """Build the JSON-safe guard adjudication summary embedded in coordinator responses."""
+    if report is None:
+        return {
+            "fingerprint": "",
+            "input_count": 0,
+            "decision_counts": {},
+            "isolated_count": 0,
+            "hard_isolated_count": 0,
+            "empty_bucket_count": 0,
+            "downweighted_count": 0,
+            "transition_accepted_count": 0,
+            "transition_count": 0,
+            "evidence_count": 0,
+            "transitions": [],
+            "evidence": [],
+            "line_profiles": [],
+        }
+    payload = report.to_dict()
+    return {
+        "fingerprint": report.fingerprint,
+        "input_count": report.input_count,
+        "decision_counts": payload["decision_counts"],
+        "isolated_count": report.isolated_count,
+        "hard_isolated_count": report.hard_isolated_count,
+        "empty_bucket_count": report.empty_bucket_count,
+        "downweighted_count": report.downweighted_count,
+        "transition_accepted_count": report.transition_accepted_count,
+        "transition_count": report.transition_count,
+        "evidence_count": len(report.evidence),
+        "transitions": payload["transitions"],
+        "evidence": payload["evidence"],
+        "line_profiles": payload["line_profiles"],
+    }
 
 
 class CalcinerCoordinator:
@@ -64,14 +106,28 @@ class CalcinerCoordinator:
         fence_policy = AshFencePolicy(
             spike_z_threshold=float(guard_cfg.get("spike_z_threshold", 4.5)),
         )
+        guard_policy = ExtremeCoalGuardPolicy.from_mapping(cfg.get("extreme_guard", {}))
+        # The declared ash/moisture hard limits in numerical_guards feed the guard's
+        # post-mask combined quality gate, keeping configuration the single source of truth.
+        guard_policy = replace(
+            guard_policy,
+            max_ash_pct=float(guard_cfg.get("max_ash_pct", guard_policy.max_ash_pct)),
+            max_moisture_pct=float(guard_cfg.get("max_moisture_pct", guard_policy.max_moisture_pct)),
+        )
 
         self.stream = KilnFeedStreamService(default_rule_version=default_spec.rule_version)
         self.masker = ClinkerPadMaskService(default_spec)
         self.reducer = CoalHeatReducerService()
         self.stepper = CalcinerStepUpdateService(step_config)
         self.fence = AshScaleFenceService(default_spec.rule_version, policy=fence_policy)
-        self.wal = CementWalCheckpointService(db_path=db_path, initial_rule=default_spec, step_config=step_config)
-        self.probe = KilnScaleProbeService()
+        self.guard = ExtremeCoalGuardService(guard_policy)
+        self.wal = CementWalCheckpointService(
+            db_path=db_path,
+            initial_rule=default_spec,
+            step_config=step_config,
+            guard_service=self.guard,
+        )
+        self.probe = KilnScaleProbeService(guard_service=self.guard)
 
         lock_rev, active_spec, active_ckpt = self.wal.current_status()
         self._sync_modules_from_wal(active_spec, active_ckpt.model_state, active_ckpt.heat_state)
@@ -101,7 +157,11 @@ class CalcinerCoordinator:
         window_cutoff_ts: int,
         expected_lock_rev: int | None = None,
     ) -> dict[str, Any]:
-        """Run M1->M2->M5->M6 ingestion pipeline for a shard with optimistic locking."""
+        """Run M1->M2 intake/masking, then WAL deterministic guard adjudication and commit.
+
+        The extreme coal guard runs inside the WAL full-active-union recomputation, so the
+        adjudication is identical for any shard split and is refreshed on retract/rollback.
+        """
         cur_rev, active_spec, _ = self.wal.current_status()
         target_rev = cur_rev if expected_lock_rev is None else expected_lock_rev
 
@@ -112,27 +172,16 @@ class CalcinerCoordinator:
             rule_version=active_spec.rule_version,
         )
         masked = self.masker.process_batch(batch.samples)
-        baseline_mean = (
-            self.heat_state.mean_heat
-            if self.heat_state.active_count > 0
-            else active_spec.clinker_target_kcal_per_kg
-        )
-        baseline_std = max(masked.guarded_std_dev, 1.0)
-        fenced = self.fence.evaluate_records(
-            masked.records,
-            baseline_mean=baseline_mean,
-            baseline_std=baseline_std,
-            strict_version=True,
-        )
         receipt: CommitReceipt = self.wal.commit_shard_batch(
             idempotency_key=idempotency_key,
             shard_id=shard_id,
-            records=fenced.gated_records,
+            records=masked.records,
             expected_lock_rev=target_rev,
         )
         self.lock_rev = receipt.lock_rev
         self.model_state = receipt.checkpoint.model_state
         self.heat_state = receipt.checkpoint.heat_state
+        guard = guard_summary(receipt.guard_report)
         return {
             "idempotency_key": receipt.idempotency_key,
             "shard_id": receipt.shard_id,
@@ -141,7 +190,13 @@ class CalcinerCoordinator:
             "idempotent_replay": receipt.idempotent_replay,
             "dropped_future_count": batch.dropped_future_count,
             "masked_padding_count": masked.masked_count,
-            "attenuated_count": fenced.attenuated_count,
+            "attenuated_count": guard["downweighted_count"],
+            "isolated_count": guard["isolated_count"],
+            "empty_bucket_count": guard["empty_bucket_count"],
+            "regime_transition_count": guard["transition_count"],
+            "guard_evidence_count": guard["evidence_count"],
+            "guard_fingerprint": guard["fingerprint"],
+            "guard": guard,
             "state_hash": receipt.checkpoint.state_hash,
             "heat_summary": receipt.checkpoint.heat_state.to_summary_dict(),
             "model_state": receipt.checkpoint.model_state.to_dict(),
@@ -164,6 +219,7 @@ class CalcinerCoordinator:
         self.lock_rev = receipt.new_lock_rev
         self.model_state = receipt.checkpoint.model_state
         self.heat_state = receipt.checkpoint.heat_state
+        guard = guard_summary(receipt.guard_report)
         return {
             "retracted_key": receipt.retracted_key,
             "reason": receipt.reason,
@@ -171,6 +227,8 @@ class CalcinerCoordinator:
             "new_lock_rev": receipt.new_lock_rev,
             "remaining_shard_count": receipt.remaining_shard_count,
             "state_hash": receipt.checkpoint.state_hash,
+            "guard_fingerprint": guard["fingerprint"],
+            "guard": guard,
             "heat_summary": receipt.checkpoint.heat_state.to_summary_dict(),
         }
 
@@ -212,6 +270,7 @@ class CalcinerCoordinator:
         self.lock_rev = outcome.new_lock_rev
         self.model_state = outcome.checkpoint.model_state
         self.heat_state = outcome.checkpoint.heat_state
+        guard = guard_summary(outcome.guard_report)
         return {
             "prev_rule_version": outcome.prev_rule_version,
             "active_rule_version": outcome.target_rule.rule_version,
@@ -221,12 +280,15 @@ class CalcinerCoordinator:
             "isolated_ckpt_count": outcome.isolated_ckpt_count,
             "state_hash": outcome.checkpoint.state_hash,
             "fenced_versions": sorted(self.fence.fenced_versions),
+            "guard_fingerprint": guard["fingerprint"],
+            "guard": guard,
         }
 
     def get_state_summary(self) -> dict[str, Any]:
         """Return current active rule, checkpoint hash, model parameters, and heat statistics."""
         lock_rev, spec, ckpt = self.wal.current_status()
         self.fence.assert_pipeline_alignment(ckpt.model_state, ckpt.heat_state)
+        guard_ledger = self.wal.get_guard_ledger(spec.rule_version)
         return {
             "rule_version": spec.rule_version,
             "lock_rev": lock_rev,
@@ -234,9 +296,89 @@ class CalcinerCoordinator:
             "state_hash": ckpt.state_hash,
             "step_index": ckpt.step_index,
             "fenced_versions": sorted(self.fence.fenced_versions),
+            "guard_ledger": guard_ledger,
             "model_state": ckpt.model_state.to_dict(),
             "heat_summary": ckpt.heat_state.to_summary_dict(),
         }
+
+    def arbitrate_window(
+        self,
+        raw_records: Iterable[KilnFeedSample | Mapping[str, Any]],
+        window_cutoff_ts: int,
+        rule_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Run intake/masking/cross-line guard arbitration over one window without committing.
+
+        The result is a pure deterministic adjudication report; callers can use it for
+        pre-commit inspection, dry-run audits, or split-consistency checks.
+        """
+        _, active_spec, _ = self.wal.current_status()
+        target_rule = rule_version or active_spec.rule_version
+        batch = self.stream.ingest_records(
+            raw_records,
+            window_cutoff_ts=window_cutoff_ts,
+            shard_id="guard-window",
+            rule_version=target_rule,
+        )
+        masked = self.masker.process_batch(batch.samples)
+        report = self.guard.arbitrate(masked.records, rule_version=target_rule)
+        payload = report.to_dict()
+        payload["dropped_future_count"] = batch.dropped_future_count
+        payload["masked_batch_count"] = masked.masked_count
+        return payload
+
+    def guard_evidence(self, rule_version: str | None = None) -> list[dict[str, Any]]:
+        """Return persisted guard adjudication evidence from the WAL ledger."""
+        return self.wal.get_guard_evidence(rule_version)
+
+    def reconcile_ledger(self, rule_version: str | None = None) -> dict[str, Any]:
+        """Verify the downstream ledger against a fresh deterministic guard recomputation."""
+        return self.wal.reconcile_guard_ledger(rule_version)
+
+    def verify_guard_split_consistency(
+        self,
+        num_lines: int = 3,
+        samples_per_line: int = 12,
+    ) -> dict[str, Any]:
+        """Verify guard outputs are identical across full/micro/line/hash/shuffled splits."""
+        _, spec, _ = self.wal.current_status()
+        samples, cutoff_ts = self.stream.generate_plant_samples(
+            num_lines=num_lines,
+            samples_per_line=samples_per_line,
+            rule_version=spec.rule_version,
+            include_padding=True,
+            include_future=True,
+        )
+        report = self.probe.verify_guard_split_parity(samples, cutoff_ts, spec)
+        return report.to_dict()
+
+    def run_guard_replay(self) -> dict[str, Any]:
+        """Run the dedicated extreme-coal guard scenario and ledger reconciliation replay."""
+        return self.probe.run_coal_guard_replay()
+
+    # Descriptive aliases for callers that use the "extreme guard / arbitration" vocabulary.
+    run_extreme_guard_replay = run_guard_replay
+
+    def arbitrate_coal_quality(
+        self,
+        raw_records: Iterable[KilnFeedSample | Mapping[str, Any]],
+        window_cutoff_ts: int,
+        rule_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`arbitrate_window`."""
+        return self.arbitrate_window(raw_records, window_cutoff_ts, rule_version)
+
+    def verify_guard_consistency(
+        self,
+        num_lines: int = 3,
+        samples_per_line: int = 12,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`verify_guard_split_consistency`."""
+        return self.verify_guard_split_consistency(num_lines, samples_per_line)
+
+    def ledger_reconcile(self, rule_version: str | None = None) -> dict[str, Any]:
+        """Alias for :meth:`reconcile_ledger`."""
+        return self.reconcile_ledger(rule_version)
 
     def verify_parity(self, num_lines: int = 3, samples_per_line: int = 10) -> ParityReport:
         """Run five-way parity probe using active calibration rule."""

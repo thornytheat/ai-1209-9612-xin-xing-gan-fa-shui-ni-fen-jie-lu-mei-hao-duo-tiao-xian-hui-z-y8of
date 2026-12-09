@@ -68,6 +68,30 @@ class FaultReplayItem:
 
 
 @dataclass(frozen=True)
+class GuardSplitParityReport:
+    """Guard arbitration equivalence across full/micro/line/hash/shuffled split modes."""
+
+    passed: bool
+    sample_count: int
+    fingerprint_full: str
+    mode_fingerprints: dict[str, str]
+    max_weight_diff: float
+    decision_counts_full: dict[str, int]
+    modes: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "passed": self.passed,
+            "sample_count": self.sample_count,
+            "fingerprint_full": self.fingerprint_full,
+            "mode_fingerprints": dict(sorted(self.mode_fingerprints.items())),
+            "max_weight_diff": self.max_weight_diff,
+            "decision_counts_full": dict(sorted(self.decision_counts_full.items())),
+            "modes": list(self.modes),
+        }
+
+
+@dataclass(frozen=True)
 class FaultReplaySuiteReport:
     """Aggregated report over all fault-injection scenarios."""
 

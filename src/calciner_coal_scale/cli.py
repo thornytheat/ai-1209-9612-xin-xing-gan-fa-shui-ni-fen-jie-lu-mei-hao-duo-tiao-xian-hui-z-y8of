@@ -29,6 +29,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--items", type=int, default=400, help="Target number of sample items")
 
     sub.add_parser("fault-replay", help="Replay numerical, masking, lock, and rollback fault cases")
+    sub.add_parser(
+        "guard-replay",
+        help="Replay extreme coal spikes, corroborated inferior-coal transitions, empty-bucket bursts, split parity, and ledger reconciliation",
+    )
+    sub.add_parser("guard", help="Alias for guard-replay extreme coal guard adjudication replay")
 
     serve_p = sub.add_parser("serve", help="Start standard-library ThreadingHTTPServer")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host")
@@ -57,6 +62,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             suite = coordinator.run_fault_replay()
             print(json.dumps(suite.to_dict(), ensure_ascii=False, indent=2))
             return 0 if suite.all_passed else 1
+
+        if args.command in ("guard-replay", "guard"):
+            report = coordinator.run_guard_replay()
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report.get("passed") else 1
 
         if args.command == "serve":
             server = create_http_server(args.host, args.port, coordinator)
